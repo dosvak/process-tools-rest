@@ -319,3 +319,71 @@ Imported as 1.6.1 on 8.6.2 and BAW 26 (flows answer on both through `ft_rest_tes
 the known Task Data ordering issue (the Tasks section completes the last open task first). One BAW 26 run lost the coach from Event
 Manager Tasks onwards (every later tab failed); the rerun was clean. Test fix: the edited Value cell is an input, so its text is not
 part of the row text - the check reads the cell. The 1.6 snapshot (list flows broken) was archived on 8.6.2.
+
+## 1.6.2 (2026-09-25): one token per instance, no duplicate moves on a loaded server
+
+User report from a heavily loaded environment: Bulk Token Selective sent several calls for the same instance and several move commands
+for one instance with different source tokens to the same target. User decision: never skip an instance with several tokens - move the
+**first token on the source step that is not an attached-event token**, only that one. Manual replication guide:
+`docs/PTREST-1.6.2-MANUAL-CHANGES.md` (generated from the generator strings).
+
+### What changed (generator only, `tools/build_ptrest.py --snapshot 1.6.2`, no new object, no business object change)
+
+- **PT Bulk Move Tokens**: one move per instance (`MOVE_PLAN`: first token in execution tree order at the source flow object whose parent
+  node holds no token); the other tokens stay and are listed ("left in place"); an attached event picked as the source moves nothing
+  ("only attached-event tokens"); duplicate ids dropped (`ptUniqueIds` in pt-helpers.js, bare numbers prefixed 2072.); no source or
+  target = no call. Before: one `moveToken` per token found at the source.
+- **PT Bulk Token Position**: attached-event tokens labelled ("attached event of <activity>" as type, "attached to <activity>" in the
+  token detail); on a tie the activity ranks before its attached events (common active token = the activity).
+- **PT Bulk Fire Timers**: duplicate ids dropped (it already fired one token per instance).
+- **PT Call REST**: POST / PUT / DELETE bodies in fixed-length streaming mode - the JDK HTTP client re-sends a buffered POST when the
+  connection breaks after the request went out; a streamed request is never re-sent.
+- Views Bulk Move Tokens / Bulk Token Selective / Fire Timers Selective: batches of 25 instances per Service Call (hidden
+  BatchBusy / BatchQueue / BatchArgs / BatchLog, next batch from On result, summed message at the end), a second Move / Fire click is
+  refused while a run is going on, an Ajax error stops the run without retry and lists what was not started.
+- Server advice (guide section 5): plug-in `ServerIOTimeoutRetry="0"` for BAW clusters, `serverBaseURL` straight to the server port.
+
+### Fixture and verification (2026-09-25)
+
+Fixture app **Token Fixture** (TOKFIX 1.0, `tools/build_tokfix.py`, twxkit with the new `boundary` node kind): *Attached Listeners*
+(Review with Reminder 4 h / Escalation 8 h non-interrupting and Deadline 24 h interrupting attached timers) and *Parallel Twin* (two
+parallel branches into Review). Imported on 8.6.2 and BAW 26. Execution tree on both: attached timer tokens are children of the Review
+token with their own flow object ids; the twin holds two sibling tokens at Review.
+Flow scripts run locally against both labs (`runflow.cjs`): attached event as source -> nothing moved; Attached Listeners with duplicate
+ids -> one move per instance, the attached tokens are cancelled with the moved token; Parallel Twin -> one token moved, one left.
+Streaming POST checked in 8.6.2 server script (IBM Java 8.0.231). Deep test `tools/pc_ptrest_test.py` section *Bulk Token Selective
+(TOKFIX)* (7 checks: labels, confirmation text, second click refused, 26 instances in 2 batches, REST state after the move, twin).
+8.6.2: **117 / 118** (`docs/ptrest_test_162.json`; the known Task Data ordering failure).
+BAW 26: the flow scripts pass (runflow against the lab, same results as 8.6.2); the coach deep test failed 40 / 120 twice
+(`docs/ptrest_test_162_26.json`) because the lab was degraded: cpu2 (host of ldap.dosvak.net, federated into the BAW 26 cell) was down,
+so every basic-auth login waited ~3 s for the LDAP repository before the file registry answered (REST call with a session cookie 20 ms,
+with basic auth 3-10 s). The PTREST flows authenticate every REST call with basic auth, so the 26-instance analysis ran past the test's
+30 s wait and every later step of those checks cascaded. Re-run the BAW 26 deep test when cpu2 / LDAP is back (1.6.1 passed 109 / 110
+there on 2026-09-24).
+
+## 1.7 (2026-12-19): tab Delete Instances Selective
+
+Request: delete a pasted list of instance ids (comma / space / new line separated) after a confirmation, on the BAW 26 Workflow Center.
+Built from the Fire Timers Selective components (user request: reuse them):
+
+| Piece | Reused / new |
+|---|---|
+| id text area `tw.options.idlist.text`, **PT Parse Instance Ids** (2072.55 or 55, duplicates and words dropped) | reused |
+| **PT Instances By Id** (PTInstanceSearch -> PTInstanceSearch): v2 `GET /processes/{id}` per parsed id, row mapper of the search (name, process, app, snapshot, track, state, created, modified); unknown ids stay in the list with state `not found: <server error>` | new flow |
+| instances table (multi select), Export CSV through PT Instances To CSV | reused |
+| buttons *Delete selected instances* / *Delete all listed instances* (**PT Delete Instances**, v2 `DELETE /processes/{id}`: finished / terminated instances only) and *Delete selected / all listed (force, Operations REST)* (**PT Delete Instances Force**, `/ops DELETE /std/bpm/processes?force=true`, any state) | reused flows |
+| confirmation dialog with the count, scope and API ("cannot be undone"); "all listed" leaves the `not found` rows out | reused pattern |
+| batch runner (25 ids per Service Call, busy guard, no retry on an Ajax error, summed result + every batch message), list read again after the run (deleted ids show `not found`) | reused (`batch_start` / `batch_result` / `batch_error`) |
+
+Change to an existing flow: the PT Delete Instances Force message now starts with the count (`Success: 25 instance(s) - forced delete
+requested (queue ...)`) so the batch runner can sum it; the Instances and Instance Cleanup tabs show the same text.
+**1.7.1**: the forced delete (PT Delete Instances Force) failed on BAW 26 with CWTBG0011E (mandatory `states`) - in every tab that offers it;
+it now sends `states=<every state>` next to `process_ids` (TWX-AUTHORING-NOTES "Forced instance delete over /ops needs states").
+Deep test: `tools/pc_ptrest_test.py` section *Delete Instances Selective* (also alone: `--only delete-selective`, starts its own 3
+Test Task Process instances).
+Not carried forward from the Workflow Center: snapshots 1.6.2.1 / 1.6.2.2 there were re-snapshots of 1.6.2 (user, 2026-12-19); 1.6.2.2
+also held an EPV `DATA` created in the designer that the generated 1.7 does not contain.
+Imported on the BAW 26 Workflow Center (wc.dosvak.net) as 1.7 (`2064.0aa074d5-3cb4-5858-bb89-e1dd58ca2bb4`, focused test 12 / 13: forced
+delete CWTBG0011E, `docs/ptrest_test_17_26_delsel.json`) and 1.7.1 (`2064.cd5e5a60-55df-5f5d-8348-b1892faced1c`, focused test **13 / 13**,
+`docs/ptrest_test_171_26_delsel.json`; the 2 console entries are Chrome's "unload is not allowed" policy notices). Full deep test and the
+8.6.2 import still to do.
